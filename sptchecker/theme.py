@@ -198,6 +198,19 @@ def endorse_glyph(size, color, filled=False):
     return _render(("endorse", size, color, filled), (size, size), paint)
 
 
+def hide_glyph(size, color):
+    """An eye struck through: the Ignore action on a local-scan update card."""
+    def paint(d, W, H):
+        stroke = max(1, int(SS * 1.1))
+        d.ellipse([W * 0.06, H * 0.24, W * 0.94, H * 0.76],
+                  outline=_rgba(color), width=stroke)
+        r = W * 0.13
+        d.ellipse([W / 2 - r, H / 2 - r, W / 2 + r, H / 2 + r], fill=_rgba(color))
+        d.line([W * 0.16, H * 0.88, W * 0.84, H * 0.12], fill=_rgba(color),
+               width=int(stroke * 1.3))
+    return _render(("hide", size, color), (size, size), paint)
+
+
 def notes_glyph(w, h, color):
     """A document-with-lines mark, shown on cards that carry change notes."""
     def paint(d, W, H):
