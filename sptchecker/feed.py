@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import requests
 
 from .config import (
+    ADDON_CATEGORY_LABEL, API_ADDONS_URL,
     API_MOD_URL, API_MODS_UPDATES_URL, API_SPT_VERSIONS_URL, API_URL, APP_VERSION,
     DC_NS, FEED_URL, FEED_UPDATED_URL, MODS_UPDATES_CHUNK_SIZE,
     PUBLISHED_CHUNK_SIZE as _PUBLISHED_CHUNK_SIZE,
@@ -252,6 +253,8 @@ def _parse_api_mod(item, spt_version=None):
     category = item.get("category") or {}
 
     return {
+        "kind": "mod",
+        "id": item.get("id"),
         "title": item.get("name", ""),
         "slug": item.get("slug", ""),
         "link": item.get("detail_url", ""),
@@ -287,6 +290,56 @@ def _fetch_mods(params, timeout=15, spt_version=None):
         resp.raise_for_status()
         mods = (_parse_api_mod(item, spt_version) for item in resp.json().get("data", []))
         return [m for m in mods if m is not None]
+    except (ForgeBlocked, ForgeRateLimited):
+        raise
+    except Exception:
+        return []
+
+
+def _parse_api_addon(item):
+    """Map a raw /api/v0/addons item (with include=versions) to the same shape
+    _parse_api_mod produces, so matching and the scan window handle both.
+
+    An add-on has no GUID, no category and no SPT constraint. Its versions are
+    constrained by its parent mod's version instead, so all of them are kept:
+    which one fits depends on the parent version installed, which only the
+    matcher knows (see matcher._resolve_addon_versions). The newest is shown
+    until then.
+    """
+    versions = [{"version": v.get("version", ""),
+                 "constraint": v.get("mod_version_constraint") or ""}
+                for v in item.get("versions") or [] if v.get("version")]
+    latest = (item.get("versions") or [{}])[0]
+    owner = item.get("owner") or {}
+    teaser = item.get("teaser", "") or ""
+    return {
+        "kind": "addon",
+        "id": item.get("id"),
+        "parent_mod_id": item.get("mod_id"),
+        "title": item.get("name", ""),
+        "slug": item.get("slug", ""),
+        "link": item.get("detail_url", ""),
+        "guid": "",
+        "author": owner.get("name", "Unknown"),
+        "version": versions[0]["version"] if versions else "",
+        "versions": versions,
+        "category": ADDON_CATEGORY_LABEL,
+        "updated": latest.get("created_at", item.get("updated_at", "")),
+        "thumb_url": item.get("thumbnail", ""),
+        "description": teaser[:300],
+        "full_description": teaser,
+    }
+
+
+def _fetch_addons(params, timeout=15):
+    """_fetch_mods for add-ons: [] on an ordinary failure, but a block or a
+    rate limit still raises, for the same reasons given there."""
+    try:
+        resp = _forge_request("get", API_ADDONS_URL,
+                              params={"include": "versions", **params},
+                              headers=_API_HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        return [_parse_api_addon(item) for item in resp.json().get("data", [])]
     except (ForgeBlocked, ForgeRateLimited):
         raise
     except Exception:
@@ -349,6 +402,62 @@ def lookup_by_query(term):
     themselves, same as lookup_by_name.
     """
     return _fetch_mods({"query": term, "per_page": 20}) if term else []
+
+
+def lookup_addons_by_name(name):
+    """lookup_by_name over add-ons. Same substring semantics (confirmed live:
+    filter[name]=Door Randomizer finds "Door Randomizer - Fika Sync")."""
+    return _fetch_addons({"filter[name]": name, "per_page": 20}) if name else []
+
+
+def lookup_addons_by_query(term):
+    """lookup_by_query over add-ons -- the route that actually found the Fika
+    sync add-on from its plugin name "DoorRandomizer.Sync"."""
+    return _fetch_addons({"query": term, "per_page": 20}) if term else []
+
+
+def lookup_listings_by_id(mod_ids=(), addon_ids=()):
+    """Fetch current listings for mods and add-ons the scan has matched before.
+
+    This is what makes a repeat scan quick: a saved match only needs its
+    listing refreshed -- the newest version can have moved since -- and
+    filter[id] answers PUBLISHED_CHUNK_SIZE of them per request, where
+    matching one from scratch takes anywhere from one request to a dozen.
+
+    Returns (found, failed). found maps ("mod" | "addon", id) to a listing.
+    failed holds the keys whose chunk got no usable answer: a request error,
+    a rate limit, or an empty page for several ids, which (as in
+    unpublished_links) is far likelier to be an API problem than a mass
+    unpublish. A key in neither was asked about and is not on the Forge any
+    more. A block still raises -- it fails every request alike.
+    """
+    found, failed = {}, set()
+    for kind, ids, url, parse in (
+        ("mod", mod_ids, API_URL, _parse_api_mod),
+        ("addon", addon_ids, API_ADDONS_URL, _parse_api_addon),
+    ):
+        ids = sorted({str(i) for i in ids if i is not None}, key=lambda i: (len(i), i))
+        for i in range(0, len(ids), _PUBLISHED_CHUNK_SIZE):
+            chunk = ids[i:i + _PUBLISHED_CHUNK_SIZE]
+            params = {"filter[id]": ",".join(chunk), "per_page": _PUBLISHED_CHUNK_SIZE,
+                      "include": "versions,category" if kind == "mod" else "versions"}
+            try:
+                resp = _forge_request("get", url, params=params,
+                                      headers=_API_HEADERS, timeout=20)
+                resp.raise_for_status()
+                data = resp.json().get("data", [])
+            except ForgeBlocked:
+                raise
+            except Exception:
+                data = None
+            if data is None or (not data and len(chunk) > 1):
+                failed.update((kind, int(x)) for x in chunk)
+                continue
+            for item in data:
+                listing = parse(item)
+                if listing and listing.get("id") is not None:
+                    found[(kind, int(listing["id"]))] = listing
+    return found, failed
 
 
 def lookup_updates(pairs, spt_version):

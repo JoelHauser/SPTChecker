@@ -43,6 +43,9 @@ FEED_UPDATED_URL = "https://sp-mod.com/mods/rss?sort=updated"
 API_URL = "https://sp-mod.com/api/v0/mods"
 API_MOD_URL = "https://sp-mod.com/api/v0/mod"
 API_MODS_UPDATES_URL = "https://sp-mod.com/api/v0/mods/updates"
+# Add-ons are their own kind of listing (sp-mod.com/addon/<id>/...), with no
+# GUID and versions constrained by their parent mod's version, not by SPT's.
+API_ADDONS_URL = "https://sp-mod.com/api/v0/addons"
 API_SPT_VERSIONS_URL = "https://sp-mod.com/api/v0/spt/versions"
 FORGE_URL = "https://sp-mod.com/mods"
 FORGE_USER_URL = "https://sp-mod.com/user"
@@ -157,6 +160,16 @@ SPT_SERVER_EXE_SUBPATHS = tuple(f"{d}/{SPT_SERVER_EXE_NAME}" for d in SERVER_DIR
 # documented cap -- chunk defensively so a large install never risks the
 # request line getting rejected/truncated by a proxy or server limit.
 MODS_UPDATES_CHUNK_SIZE = 40
+# A scan remembers which Forge listing each installed mod matched, so later
+# scans only look up mods they haven't seen (see matcher.match_local_mods). A
+# mod that matched nothing is remembered too -- searching for it again costs
+# up to a dozen requests every scan -- but only this long, so a mod uploaded
+# to the Forge after the scan that missed it is still found without the user
+# having to know to press Re-match all.
+LOCAL_MATCH_MISS_RETRY_DAYS = 7
+# What an add-on's card shows where a mod's shows its category. Not in
+# CATEGORY_COLORS on purpose: add-ons take the default accent.
+ADDON_CATEGORY_LABEL = "Add-on"
 # Batched published-status lookups are bounded by the API's documented
 # per_page maximum of 50.
 PUBLISHED_CHUNK_SIZE = 50

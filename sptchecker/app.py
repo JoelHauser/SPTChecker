@@ -20,7 +20,7 @@ from .config import (
 )
 from .feed import ForgeBlocked, fetch_feeds, fetch_spt_versions, unpublished_links
 from .localmods import detect_spt_version, scan_installed_mods
-from .matcher import match_local_mods
+from .matcher import is_update_ignored, match_local_mods
 from .platform import (
     badge_icon, create_show_event, disable_resize_repaint, disable_show_animation,
     is_startup_enabled,
@@ -35,7 +35,7 @@ from .theme import (
 )
 from .update import check_for_update
 from .widgets import (
-    CARD_GAP, ContextMenu, LocalScanSettingsWindow, ModCard, StatsWindow,
+    CARD_GAP, ContextMenu, LocalScanSettingsWindow, ModCard, StatsWindow, Tooltips,
     build_scroll_area, card_pitch, placeholder_photo,
 )
 
@@ -258,9 +258,8 @@ class SPTCheckerApp:
         self._btn = flat_button(hdr, "Check Now", self._check_now, accent=ACCENT_NEW,
                                 bg=STATUS_BG, padx=14, pady=5)
         self._btn.pack(side="right")
-        self._tooltip_id = None
-        self._tooltip_win = None
-        self._bind_tooltip(self._btn, "Check the Forge for new or updated mods")
+        self._tooltips = Tooltips(self.root)
+        self._tooltips.bind(self._btn, "Check the Forge for new or updated mods")
 
         # Beside Check Now rather than among the popups: it decides what every
         # check fetches, and its label is the only sign on screen that the
@@ -348,7 +347,7 @@ class SPTCheckerApp:
         self._forge_dot_idle = dot(7, TEXT_FAINT)
         self._forge_dot = tk.Label(inner, image=self._forge_dot_idle, bg=STATUS_BG)
         self._forge_dot.pack(side="left", padx=(0, 8))
-        self._bind_tooltip(
+        self._tooltips.bind(
             self._forge_dot,
             "Green: last check reached the Forge OK\nRed: last check failed (retrying)",
         )
@@ -390,61 +389,16 @@ class SPTCheckerApp:
 
     # ── Tooltip ─────────────────────────────────────────────────────────
 
-    def _popup_shell(self, widget, pad_x=10, pad_y=7):
-        """A bordered dark panel anchored under `widget`, used for both the
-        hover tooltips and the category legend. The 1px outer frame is doing
-        real work: an unbordered dark popup over a dark window has no edge, so
-        it reads as text spilling onto the page rather than as a panel."""
-        x = widget.winfo_rootx()
-        y = widget.winfo_rooty() + widget.winfo_height() + 6
-        tw = tk.Toplevel(self.root)
-        tw.wm_overrideredirect(True)
-        tw.wm_geometry(f"+{x}+{y}")
-        tw.configure(bg=BORDER)
-        inner = tk.Frame(tw, bg=CARD_BG, padx=pad_x, pady=pad_y)
-        inner.pack(padx=1, pady=1)
-        return tw, inner
-
-    def _bind_tooltip(self, widget, text):
-        # add="+": a PillButton draws its own hover on these same events, and
-        # replacing its bindings left Check Now with no hover highlight at all.
-        widget.bind("<Enter>", lambda _e: self._tooltip_hover_start(widget, text), add="+")
-        widget.bind("<Leave>", self._tooltip_hover_end, add="+")
-
-    def _tooltip_hover_start(self, widget, text):
-        # Clear any pending or open tooltip first. Overwriting the id of a
-        # still-pending one orphaned it: it fired anyway, and the window it
-        # opened was never tracked, so no Leave could ever close it.
-        self._tooltip_hover_end()
-        self._tooltip_id = self.root.after(700, lambda: self._show_tooltip(widget, text))
-
-    def _tooltip_hover_end(self, _e=None):
-        if self._tooltip_id:
-            self.root.after_cancel(self._tooltip_id)
-            self._tooltip_id = None
-        if self._tooltip_win:
-            self._tooltip_win.destroy()
-            self._tooltip_win = None
-
-    def _show_tooltip(self, widget, text):
-        self._tooltip_id = None
-        tw, inner = self._popup_shell(widget)
-        tk.Label(inner, text=text, font=font(8), fg=TEXT, bg=CARD_BG,
-                 justify="left").pack()
-        self._tooltip_win = tw
-
     def _legend_enter(self, _e):
         self._legend_icon.configure(image=self._legend_icon_bright)
-        self._tooltip_hover_end()
-        self._tooltip_id = self.root.after(400, self._show_legend)
+        self._tooltips.schedule(self._show_legend, delay_ms=400)
 
     def _legend_leave(self, _e=None):
         self._legend_icon.configure(image=self._legend_icon_dim)
-        self._tooltip_hover_end()
+        self._tooltips.hide()
 
     def _show_legend(self):
-        self._tooltip_id = None
-        tw, inner = self._popup_shell(self._legend_icon, pad_x=14, pad_y=12)
+        tw, inner = self._tooltips.shell(self._legend_icon, pad_x=14, pad_y=12)
         tk.Label(inner, text="CARD BORDER = CATEGORY", font=font(8, "bold"),
                  fg=TEXT_FAINT, bg=CARD_BG, anchor="w").grid(
             row=0, column=0, columnspan=4, sticky="w", pady=(0, 9))
@@ -463,7 +417,7 @@ class SPTCheckerApp:
                      anchor="w").grid(row=row, column=col + 1, sticky="w",
                                       padx=(0, 18), pady=3)
 
-        self._tooltip_win = tw
+        return tw
 
     # ── Settings ───────────────────────────────────────────────────────
 
@@ -658,6 +612,9 @@ class SPTCheckerApp:
             on_scan_now=self._scan_local_now,
             on_endorse=self._mark_endorsed,
             endorsed=self.state.get("endorsed", []),
+            ignored=self.state.get("ignored_updates", {}),
+            on_ignore=self._ignore_update,
+            on_unignore=self._unignore_update,
         )
         if self._scanning:
             # A scan is already running (e.g. the startup auto-scan) --
@@ -681,6 +638,16 @@ class SPTCheckerApp:
             endorsed.append(link)
             save_state(self.state)
 
+    def _ignore_update(self, link, version):
+        """Hide a mod's update: `version` skips just that one, None skips them
+        all until undone. See matcher.is_update_ignored for how it's read."""
+        self.state.setdefault("ignored_updates", {})[link] = {"version": version}
+        save_state(self.state)
+
+    def _unignore_update(self, link):
+        if self.state.get("ignored_updates", {}).pop(link, None) is not None:
+            save_state(self.state)
+
     def _toggle_local_scan(self, enabled):
         self.state["local_scan_enabled"] = enabled
         save_state(self.state)
@@ -694,24 +661,31 @@ class SPTCheckerApp:
             self._update_spt_picker()
             self._recheck()
 
-    def _scan_local_now(self):
+    def _scan_local_now(self, rematch=False):
         if self._scanning:
             return
         self._scanning = True
-        threading.Thread(target=self._bg_scan_local, daemon=True).start()
+        threading.Thread(target=self._bg_scan_local, args=(rematch,), daemon=True).start()
 
-    def _bg_scan_local(self):
+    def _bg_scan_local(self, rematch=False):
         try:
             spt_path = self.state.get("spt_install_path", "")
             local_mods = scan_installed_mods(spt_path)
-            results = match_local_mods(
+            results, match_cache = match_local_mods(
                 local_mods,
                 spt_version=detect_spt_version(spt_path),
                 on_progress=lambda done, total: self.root.after(
                     0, self._update_scan_progress, done, total),
+                on_status=lambda text: self.root.after(0, self._update_scan_status, text),
+                # Re-match all is a scan that remembers nothing.
+                cache=None if rematch else self.state.get("local_match_cache"),
             )
+            self.state["local_match_cache"] = match_cache
+            ignored = self.state.get("ignored_updates", {})
             for r in results:
-                if r["update_available"]:
+                # Ignored updates aren't shown as cards, so their thumbnails
+                # would be R2 traffic for nothing (see THUMB_MAX_AGE_DAYS).
+                if r["update_available"] and not is_update_ignored(r, ignored):
                     # May be None -- the widget falls back to its shared
                     # placeholder, no need to render one per mod here.
                     r["_pil"] = download_thumb(r["forge"].get("thumb_url"))
@@ -731,7 +705,9 @@ class SPTCheckerApp:
         if self._local_scan_window and self._local_scan_window.winfo_exists():
             self._local_scan_window.set_results(results)
 
-        updates = [r for r in results if r["update_available"]]
+        ignored = self.state.get("ignored_updates", {})
+        updates = [r for r in results
+                   if r["update_available"] and not is_update_ignored(r, ignored)]
         if updates:
             self._send_list_toast(
                 f"{len(updates)} Installed Mod{'s' if len(updates) != 1 else ''} Can Be Updated",
@@ -748,6 +724,10 @@ class SPTCheckerApp:
     def _update_scan_progress(self, done, total):
         if self._local_scan_window and self._local_scan_window.winfo_exists():
             self._local_scan_window.set_progress(done, total)
+
+    def _update_scan_status(self, text):
+        if self._local_scan_window and self._local_scan_window.winfo_exists():
+            self._local_scan_window.set_status(text)
 
     # ── System tray ────────────────────────────────────────────────────
 
@@ -767,7 +747,7 @@ class SPTCheckerApp:
     def _hide_to_tray(self):
         # A tooltip still pending would otherwise open over the desktop after
         # the window is gone, with nothing left under the pointer to close it.
-        self._tooltip_hover_end()
+        self._tooltips.hide()
         self._save_geometry()
         self._visible = False
         self.root.withdraw()
@@ -867,7 +847,7 @@ class SPTCheckerApp:
         self._update_lbl.configure(cursor="hand2")
         self._update_lbl.pack(side="right", padx=(0, 16))
         self._update_lbl.bind("<Button-1>", lambda _e: webbrowser.open(self._update_url))
-        self._bind_tooltip(
+        self._tooltips.bind(
             self._update_lbl,
             f"SPTChecker v{version} is on the Forge.\nClick to open its page.")
 

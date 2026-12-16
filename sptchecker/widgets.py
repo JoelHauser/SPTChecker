@@ -16,10 +16,11 @@ from .config import (
 )
 from .feed import fetch_author_id
 from .localmods import validate_spt_root
+from .matcher import is_update_ignored
 from .state import placeholder_thumb
 from .theme import (
     CAP_W, CARD_BORDER_W, RoundedPanel, ToggleSwitch, blend, card_caps, chip,
-    dot, ellipsize, endorse_glyph, flat_button, font, lighten, notes_glyph, pill,
+    dot, ellipsize, endorse_glyph, flat_button, font, hide_glyph, lighten, notes_glyph, pill,
     rounded_photo, rounded_rect,
 )
 from .utils import parse_dt
@@ -28,7 +29,7 @@ from .utils import parse_dt
 # one place even though the implementation now lives in theme.
 __all__ = [
     "ChangeNotesWindow", "ContextMenu", "FramelessPopup", "LocalScanSettingsWindow",
-    "MiniScrollbar", "ModCard", "StatsWindow", "build_scroll_area", "card_pitch",
+    "MiniScrollbar", "ModCard", "StatsWindow", "Tooltips", "build_scroll_area", "card_pitch",
     "flat_button", "placeholder_photo", "render_markdown", "section_heading",
 ]
 
@@ -74,6 +75,81 @@ class ContextMenu(tk.Toplevel):
         self.wm_geometry(f"+{x}+{y}")
         self.deiconify()
         self.focus_force()
+
+
+class Tooltips:
+    """Hover tooltips for one window and anything it opens, at most one on
+    screen at a time.
+
+    Shared by the main window and the popups so every tooltip in the app looks
+    and behaves the same. One pending/open slot per instance rather than per
+    widget: moving from one control straight onto the next must close the
+    first tooltip, not stack a second beside it.
+    """
+
+    DELAY_MS = 700
+    WRAP_PX = 300
+
+    def __init__(self, root):
+        self._root = root
+        self._after_id = None
+        self._win = None
+
+    def shell(self, widget, pad_x=10, pad_y=7):
+        """A bordered dark panel anchored under `widget`, used for both the
+        hover tooltips and the category legend. The 1px outer frame is doing
+        real work: an unbordered dark popup over a dark window has no edge, so
+        it reads as text spilling onto the page rather than as a panel."""
+        x = widget.winfo_rootx()
+        y = widget.winfo_rooty() + widget.winfo_height() + 6
+        tw = tk.Toplevel(self._root)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        tw.configure(bg=BORDER)
+        inner = tk.Frame(tw, bg=CARD_BG, padx=pad_x, pady=pad_y)
+        inner.pack(padx=1, pady=1)
+        return tw, inner
+
+    def bind(self, widget, text):
+        # add="+": a PillButton draws its own hover on these same events, and
+        # replacing its bindings left Check Now with no hover highlight at all.
+        widget.bind("<Enter>", lambda _e: self.schedule(
+            lambda: self._show_text(widget, text)), add="+")
+        widget.bind("<Leave>", self.hide, add="+")
+        # A click acts on the control; the explanation of it is done with.
+        widget.bind("<ButtonPress>", self.hide, add="+")
+
+    def schedule(self, build, delay_ms=DELAY_MS):
+        """Run build() after the hover delay; it returns the window it opened,
+        which the next hide() closes."""
+        # Clear any pending or open tooltip first. Overwriting the id of a
+        # still-pending one orphaned it: it fired anyway, and the window it
+        # opened was never tracked, so no Leave could ever close it.
+        self.hide()
+        self._after_id = self._root.after(delay_ms, lambda: self._open(build))
+
+    def _open(self, build):
+        self._after_id = None
+        self._win = build()
+
+    def hide(self, _e=None):
+        if self._after_id:
+            self._root.after_cancel(self._after_id)
+            self._after_id = None
+        if self._win:
+            try:
+                self._win.destroy()
+            except tk.TclError:
+                pass
+            self._win = None
+
+    def _show_text(self, widget, text):
+        if not widget.winfo_exists():
+            return None
+        tw, inner = self.shell(widget)
+        tk.Label(inner, text=text, font=font(8), fg=TEXT, bg=CARD_BG,
+                 justify="left", wraplength=self.WRAP_PX).pack()
+        return tw
 
 
 SCROLL_PX = 1
@@ -854,15 +930,23 @@ class LocalScanSettingsWindow(FramelessPopup):
     WIDTH, HEIGHT = 470, 580
 
     def __init__(self, parent, enabled, spt_path, on_toggle, on_path_change,
-                 on_scan_now, on_endorse=None, endorsed=()):
+                 on_scan_now, on_endorse=None, endorsed=(), ignored=None,
+                 on_ignore=None, on_unignore=None):
         super().__init__(parent, "Local Mod Scan")
         self._on_toggle = on_toggle
         self._on_path_change = on_path_change
         self._on_scan_now = on_scan_now
         self._on_endorse = on_endorse
         self._endorsed = set(endorsed)
+        # A copy, kept in step through the callbacks below the same way
+        # _endorsed is -- the app owns the saved list.
+        self._ignored = dict(ignored or {})
+        self._on_ignore = on_ignore
+        self._on_unignore = on_unignore
+        self._results = None
         self._spt_path = spt_path
         self._photos = []
+        self._tooltips = Tooltips(self)
         shell = self._shell
 
         setup = RoundedPanel(shell, fill=CARD_BG, bg=BG, padx=14, pady=12)
@@ -895,9 +979,28 @@ class LocalScanSettingsWindow(FramelessPopup):
                                         anchor="w")
         self._validation_lbl.pack(fill="x", pady=(8, 12))
 
-        self._scan_btn = flat_button(form, "Scan Now", self._scan_now,
+        buttons = tk.Frame(form, bg=CARD_BG)
+        buttons.pack(fill="x")
+        self._scan_btn = flat_button(buttons, "Scan Now", self._scan_now,
                                      accent=ACCENT_NEW, bg=CARD_BG, padx=16, pady=6)
-        self._scan_btn.pack(anchor="w")
+        self._scan_btn.pack(side="left")
+        self._rematch_btn = flat_button(buttons, "Re-match All",
+                                        lambda: self._scan_now(rematch=True),
+                                        bg=CARD_BG, padx=12, pady=6)
+        self._rematch_btn.pack(side="left", padx=(8, 0))
+        self._tooltips.bind(
+            self._scan_btn,
+            "Reads your mod folders and checks every mod for updates.\n\n"
+            "Mods found on an earlier scan reuse the Forge page they were "
+            "matched to, so only newly added mods are looked up, and a scan "
+            "usually takes a few seconds. Mods you've removed are forgotten.")
+        self._tooltips.bind(
+            self._rematch_btn,
+            "Forgets every saved match and looks each mod up on the Forge "
+            "again, like the first scan did. That can take a few minutes.\n\n"
+            "Use it if a mod was matched to the wrong Forge page, or to search "
+            "again for mods listed as not found. Those are retried on their own "
+            "once a week anyway.")
 
         # Progress bar -- hidden until a scan is actually running (see
         # set_progress); packed/unpacked rather than left empty so it takes
@@ -921,6 +1024,12 @@ class LocalScanSettingsWindow(FramelessPopup):
         self._update_validation()
         self._set_message("Click Scan Now to check your installed mods against the Forge.")
         self.resurface()
+
+    def destroy(self):
+        # Its tooltip is a separate window: closing this one under the pointer
+        # leaves no Leave event to take the tooltip down with it.
+        self._tooltips.hide()
+        super().destroy()
 
     def _display_path(self):
         if not self._spt_path:
@@ -966,11 +1075,13 @@ class LocalScanSettingsWindow(FramelessPopup):
             self._validation_lbl.configure(
                 text="⚠  Couldn't find BepInEx, SPT_Runtime or SPT folders here", fg=ACCENT_UPD)
             valid = False
-        self._scan_btn.configure(state="normal" if (valid and self._enabled_var.get()) else "disabled")
+        state = "normal" if (valid and self._enabled_var.get()) else "disabled"
+        self._scan_btn.configure(state=state)
+        self._rematch_btn.configure(state=state)
 
-    def _scan_now(self):
+    def _scan_now(self, rematch=False):
         self.set_scanning()
-        self._on_scan_now()
+        self._on_scan_now(rematch)
 
     def _clear_results(self):
         for w in self._results_frame.winfo_children():
@@ -992,6 +1103,7 @@ class LocalScanSettingsWindow(FramelessPopup):
         message shown, progress bar visible. Also called by the app when the
         window is opened while a scan is already running."""
         self._scan_btn.configure(state="disabled", text="Scanning…")
+        self._rematch_btn.configure(state="disabled")
         self._set_message("Scanning your mod folders…")
         self._progress_frac = 0.0
         self._progress_lbl.configure(text="Reading installed mods…")
@@ -1035,9 +1147,15 @@ class LocalScanSettingsWindow(FramelessPopup):
         if total <= 0:
             return
         self._show_progress_frame()
-        self._progress_lbl.configure(text=f"Checking mod {done} of {total} against the Forge…")
+        self._progress_lbl.configure(
+            text=f"Looking up new mod {done} of {total} on the Forge…")
         self._progress_frac = min(1.0, done / total)
         self._draw_progress()
+
+    def set_status(self, text):
+        """Name a scan phase that has no per-mod progress to count."""
+        self._show_progress_frame()
+        self._progress_lbl.configure(text=text)
 
     def _add_section_header(self, text, color=TEXT_BRIGHT, count=None):
         row = tk.Frame(self._results_frame, bg=BG)
@@ -1073,13 +1191,56 @@ class LocalScanSettingsWindow(FramelessPopup):
         if self._on_endorse:
             self._on_endorse(link)
 
+    def _ignore(self, link, version):
+        self._ignored[link] = {"version": version}
+        if self._on_ignore:
+            self._on_ignore(link, version)
+        self._rerender()
+
+    def _unignore(self, link):
+        self._ignored.pop(link, None)
+        if self._on_unignore:
+            self._on_unignore(link)
+        self._rerender()
+
+    def _rerender(self):
+        """Redraw the same results after an ignore changed, keeping the place
+        in the list -- the action was taken partway down it."""
+        canvas = self._results_frame.master
+        top = canvas.yview()[0]
+        self._tooltips.hide()
+        self.set_results(self._results)
+        canvas.update_idletasks()
+        canvas.yview_moveto(top)
+
+    def _add_ignored_row(self, r):
+        forge = r["forge"]
+        skipped = (self._ignored.get(forge["link"]) or {}).get("version")
+        row = tk.Frame(self._results_frame, bg=BG)
+        row.pack(fill="x", padx=(2, 4), pady=2)
+        undo = flat_button(row, "Undo", lambda link=forge["link"]: self._unignore(link),
+                           font_size=8, padx=8, pady=2)
+        undo.pack(side="right")
+        self._tooltips.bind(undo, "Show this update again")
+        what = f"ignoring {skipped}" if skipped else "ignoring all updates"
+        label = tk.Label(row, text=f"{forge['title']}   ·   {r['current_version']} → "
+                                   f"{r['available_version']}   ·   {what}",
+                         font=font(9), fg=TEXT_DIM, bg=BG, anchor="w", cursor="hand2")
+        label.pack(side="left", fill="x", expand=True)
+        label.bind("<Button-1>", lambda _e, link=forge["link"]: webbrowser.open(link))
+        label.bind("<Enter>", lambda _e: label.configure(fg=TEXT_BRIGHT))
+        label.bind("<Leave>", lambda _e: label.configure(fg=TEXT_DIM))
+
     def set_results(self, results):
+        self._results = results
         self._scan_btn.configure(text="Scan Now")
         self._update_validation()
         self._progress_frame.pack_forget()
         self._clear_results()
 
-        updates = [r for r in results if r["update_available"]]
+        flagged = [r for r in results if r["update_available"]]
+        ignored = [r for r in flagged if is_update_ignored(r, self._ignored)]
+        updates = [r for r in flagged if not is_update_ignored(r, self._ignored)]
         up_to_date = [r for r in results if r["forge"] and not r["update_available"]]
         # A rate-limited lookup comes back shaped exactly like a genuine miss:
         # no forge match. Split the two apart before display, so a throttled
@@ -1097,6 +1258,8 @@ class LocalScanSettingsWindow(FramelessPopup):
         parts = [(len(updates), "to update", ACCENT_UPD),
                  (len(up_to_date), "up to date", ACCENT_NEW),
                  (len(unmatched), "not on Forge", TEXT_DIM)]
+        if ignored:
+            parts.append((len(ignored), "ignored", TEXT_DIM))
         if unchecked:
             parts.append((len(unchecked), "unchecked", ACCENT_DANGER))
         for n, label, color in parts:
@@ -1129,8 +1292,14 @@ class LocalScanSettingsWindow(FramelessPopup):
                           else placeholder_photo(mod["category"]))
                 self._photos.append(photo)
                 ModCard(self._results_frame, mod, accent, photo,
-                        on_endorse=self._mark_endorsed).pack(
+                        on_endorse=self._mark_endorsed, on_ignore=self._ignore,
+                        tooltips=self._tooltips).pack(
                     fill="x", pady=CARD_GAP, padx=(0, 4))
+
+        if ignored:
+            self._add_section_header("Ignored", TEXT_DIM, len(ignored))
+            for r in ignored:
+                self._add_ignored_row(r)
 
         if up_to_date:
             self._add_section_header("Up to Date", ACCENT_NEW, len(up_to_date))
@@ -1315,7 +1484,8 @@ class ModCard(tk.Canvas):
     PAD_R = 11
     GAP = 10         # thumbnail to text
 
-    def __init__(self, parent, mod, accent, photo, on_endorse=None):
+    def __init__(self, parent, mod, accent, photo, on_endorse=None, on_ignore=None,
+                 tooltips=None):
         # Content box is taller than the thumbnail so the three text rows get
         # their full line height -- sized to the thumbnail instead, the
         # description row loses its descenders to the bottom of the card.
@@ -1326,6 +1496,9 @@ class ModCard(tk.Canvas):
         self._photo = photo
         self._accent = accent
         self._on_endorse = on_endorse
+        # on_ignore(link, version) -- version None means every update. Only
+        # the local scan's update cards pass it; the feed has nothing to hide.
+        self._on_ignore = on_ignore
         self._endorsed = bool(mod.get("endorsed"))
         self._fill = CARD_BG
         self._lines = []
@@ -1407,6 +1580,24 @@ class ModCard(tk.Canvas):
         if ENDORSE_ENABLED and mod.get("link"):
             self._sync_endorse_glyph(build=True)
 
+        self._ignore_lbl = None
+        if on_ignore and mod.get("link"):
+            self._ignore_dim = hide_glyph(14, TEXT_FAINT)
+            self._ignore_lit = hide_glyph(14, TEXT_BRIGHT)
+            ignore = tk.Label(desc_row, image=self._ignore_dim, bg=CARD_BG,
+                              cursor="hand2", bd=0)
+            ignore.pack(side="right", padx=(7, 2))
+            ignore.bind("<Enter>", lambda e: (self._enter(e),
+                                              ignore.configure(image=self._ignore_lit)))
+            ignore.bind("<Leave>", lambda e: (self._leave(e),
+                                              ignore.configure(image=self._ignore_dim)))
+            ignore.bind("<Button-1>", self._show_ignore_menu)
+            if tooltips:
+                tooltips.bind(ignore, "Ignore this update. It's hidden from this list "
+                                      "and from notifications, and can be brought "
+                                      "back from the Ignored section below.")
+            self._ignore_lbl = ignore
+
         desc = _ClippedText(desc_row, mod.get("description", ""), font(8),
                             TEXT_DIM, CARD_BG)
         desc.canvas.pack(side="left", fill="x", expand=True)
@@ -1484,7 +1675,7 @@ class ModCard(tk.Canvas):
         return "break"
 
     def _interactive(self):
-        skip = {self._notes_lbl, self._endorse_lbl}
+        skip = {self._notes_lbl, self._endorse_lbl, self._ignore_lbl}
         widgets = [self, self._body, self._img_lbl, self._meta, self._desc_row]
         widgets += [line.canvas for line in self._lines]
         widgets += self._chips
@@ -1550,7 +1741,21 @@ class ModCard(tk.Canvas):
         if self._mod.get("changelog"):
             items.insert(0, ("View Change Notes", self._show_change_notes))
             items.insert(1, ("-", None))
+        if self._on_ignore:
+            items += [("-", None), *self._ignore_items()]
         ContextMenu(self, items).show(e.x_root, e.y_root)
+
+    def _ignore_items(self):
+        link, version = self._mod["link"], self._mod.get("version")
+        items = [("Ignore all updates to this mod", lambda: self._on_ignore(link, None))]
+        if version:
+            items.insert(0, (f"Ignore version {version}",
+                             lambda: self._on_ignore(link, version)))
+        return items
+
+    def _show_ignore_menu(self, e):
+        ContextMenu(self, self._ignore_items()).show(e.x_root, e.y_root)
+        return "break"
 
     def _toggle_change_notes(self, _e=None):
         """Clicking the notes icon a second time closes what it opened."""
